@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>俄罗斯方块</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #1a1a2e; color: #eee; font-family: 'Segoe UI', sans-serif;
+  min-height: 100vh; display: flex; justify-content: center; align-items: center;
+}
+.game-container {
+  display: flex; gap: 24px; padding: 20px;
+  background: #16213e; border-radius: 16px; box-shadow: 0 0 40px rgba(0,0,0,.5);
+}
+canvas { display: block; }
+#board { border: 2px solid #0f3460; border-radius: 4px; }
+.sidebar {
+  display: flex; flex-direction: column; gap: 16px; width: 160px;
+}
+.panel {
+  background: #0f3460; border-radius: 8px; padding: 12px;
+}
+.panel h3 { font-size: 13px; color: #8ab4f8; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 1px; }
+#next-canvas { margin: 0 auto; display: block; }
+.stat { display: flex; justify-content: space-between; padding: 4px 0; font-size: 15px; }
+.stat span:last-child { color: #8ab4f8; font-weight: bold; font-variant-numeric: tabular-nums; }
+.controls { font-size: 12px; color: #667; line-height: 1.8; }
+.controls kbd {
+  display: inline-block; background: #1a1a2e; padding: 0 6px; border-radius: 3px;
+  font-family: inherit; color: #8ab4f8; border: 1px solid #0f3460;
+}
+#restart-btn {
+  background: #e94560; color: #fff; border: none; padding: 10px;
+  border-radius: 8px; font-size: 15px; cursor: pointer; font-weight: bold;
+  transition: background .15s;
+}
+#restart-btn:hover { background: #d63851; }
+.game-over-overlay {
+  position: absolute; inset: 0; background: rgba(0,0,0,.75);
+  display: none; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; border-radius: 4px;
+}
+.game-over-overlay.show { display: flex; }
+.game-over-overlay h2 { font-size: 28px; color: #e94560; }
+.game-over-overlay p { font-size: 16px; color: #8ab4f8; }
+.board-wrap { position: relative; }
+</style>
+</head>
+<body>
+<div class="game-container">
+  <div class="board-wrap">
+    <canvas id="board" width="300" height="600"></canvas>
+    <div class="game-over-overlay" id="gameOverOverlay">
+      <h2>游戏结束</h2>
+      <p>得分: <span id="finalScore">0</span></p>
+    </div>
+  </div>
+  <div class="sidebar">
+    <div class="panel">
+      <h3>下一个</h3>
+      <canvas id="next-canvas" width="120" height="120"></canvas>
+    </div>
+    <div class="panel">
+      <div class="stat"><span>得分</span><span id="score">0</span></div>
+      <div class="stat"><span>行数</span><span id="lines">0</span></div>
+      <div class="stat"><span>等级</span><span id="level">0</span></div>
+    </div>
+    <button id="restart-btn">重新开始</button>
+    <div class="controls">
+      <kbd>←</kbd><kbd>→</kbd> 移动 &nbsp; <kbd>↑</kbd> 旋转<br>
+      <kbd>↓</kbd> 加速 &nbsp; <kbd>Space</kbd> 硬降<br>
+      <kbd>C</kbd> 保留
+    </div>
+  </div>
+</div>
+<script>
+const COLS = 10, ROWS = 20, BLOCK = 30;
+const $ = id => document.getElementById(id);
+const board = $('board'), ctx = board.getContext('2d');
+const nextCanvas = $('next-canvas'), nctx = nextCanvas.getContext('2d');
+
+// Tetromino shapes
+const SHAPES = {
+  I: [[1,1,1,1]],
+  O: [[1,1],[1,1]],
+  T: [[0,1,0],[1,1,1]],
+  S: [[0,1,1],[1,1,0]],
+  Z: [[1,1,0],[0,1,1]],
+  J: [[1,0,0],[1,1,1]],
+  L: [[0,0,1],[1,1,1]],
+};
+const COLORS = {
+  I: '#00f0f0', O: '#f0f000', T: '#a000f0',
+  S: '#00f000', Z: '#f00000', J: '#0000f0', L: '#f0a000',
+};
+
+function rotateCW(matrix) {
+  const H = matrix.length, W = matrix[0].length;
+  const result = Array.from({length: W}, () => Array(H).fill(0));
+  for (let r = 0; r < H; r++)
+    for (let c = 0; c < W; c++)
+      result[c][H - 1 - r] = matrix[r][c];
+  return result;
+}
+
+class Tetris {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.grid = Array.from({length: ROWS}, () => Array(COLS).fill(null));
+    this.score = 0;
+    this.lines = 0;
+    this.level = 0;
+    this.gameOver = false;
+    this.bag = [];
+    this.current = null;
+    this.holdPiece = null;
+    this.canHold = true;
+    this.next = this.getNextPiece();
+    this.spawnPiece();
+    this.dropCounter = 0;
+    this.lastTime = 0;
+    this.updateUI();
+  }
+
+  getDropInterval() {
+    return Math.max(50, 1000 - this.level * 80);
+  }
+
+  getBag() {
+    const pieces = ['I','O','T','S','Z','J','L'];
+    for (let i = pieces.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pieces[i], pieces[j]] = [pieces[j], pieces[i]];
+    }
+    return pieces;
+  }
+
+  getNextPiece() {
+    if (this.bag.length === 0) this.bag = this.getBag();
+    return this.bag.pop();
+  }
+
+  spawnPiece() {
+    const type = this.next;
+    this.next = this.getNextPiece();
+    const shape = SHAPES[type].map(row => [...row]);
+    this.current = {
+      type, shape,
+      x: Math.floor((COLS - shape[0].length) / 2),
+      y: 0,
+    };
+    if (this.collides(this.current.shape, this.current.x, this.current.y)) {
+      this.gameOver = true;
+      this.current = null;
+    }
+  }
+
+  collides(shape, ox, oy) {
+    for (let r = 0; r < shape.length; r++)
+      for (let c = 0; c < shape[r].length; c++)
+        if (shape[r][c]) {
+          const nx = ox + c, ny = oy + r;
+          if (nx < 0 || nx >= COLS || ny >= ROWS) return true;
+          if (ny >= 0 && this.grid[ny][nx] !== null) return true;
+        }
+    return false;
+  }
+
+  lockPiece() {
+    if (!this.current) return;
+    const {shape, x, y, type} = this.current;
+    for (let r = 0; r < shape.length; r++)
+      for (let c = 0; c < shape[r].length; c++)
+        if (shape[r][c]) {
+          const ny = y + r;
+          if (ny < 0) { this.gameOver = true; return; }
+          this.grid[ny][x + c] = type;
+        }
+    this.clearLines();
+    this.canHold = true;
+    this.spawnPiece();
+  }
+
+  clearLines() {
+    let cleared = 0;
+    for (let r = ROWS - 1; r >= 0; r--) {
+      if (this.grid[r].every(cell => cell !== null)) {
+        this.grid.splice(r, 1);
+        this.grid.unshift(Array(COLS).fill(null));
+        cleared++;
+        r++; // re-check same row
+      }
+    }
+    if (cleared > 0) {
+      const points = [0, 100, 300, 500, 800];
+      this.score += (points[cleared] || 800) * (this.level + 1);
+      this.lines += cleared;
+      this.level = Math.floor(this.lines / 10);
+      this.updateUI();
+    }
+  }
+
+  move(dx, dy) {
+    if (!this.current || this.gameOver) return;
+    if (!this.collides(this.current.shape, this.current.x + dx, this.current.y + dy)) {
+      this.current.x += dx;
+      this.current.y += dy;
+      return true;
+    }
+    if (dy === 1) { // moving down and collided → lock
+      this.lockPiece();
+    }
+    return false;
+  }
+
+  rotate() {
+    if (!this.current || this.gameOver) return;
+    const rotated = rotateCW(this.current.shape);
+    // Wall kick offsets
+    const kicks = [[0,0], [-1,0], [1,0], [0,-1], [-2,0], [2,0]];
+    for (const [dx, dy] of kicks) {
+      if (!this.collides(rotated, this.current.x + dx, this.current.y + dy)) {
+        this.current.shape = rotated;
+        this.current.x += dx;
+        this.current.y += dy;
+        return;
+      }
+    }
+  }
+
+  hardDrop() {
+    if (!this.current || this.gameOver) return;
+    while (!this.collides(this.current.shape, this.current.x, this.current.y + 1))
+      this.current.y++;
+    this.lockPiece();
+  }
+
+  hold() {
+    if (!this.canHold || !this.current || this.gameOver) return;
+    this.canHold = false;
+    const type = this.current.type;
+    if (this.holdPiece) {
+      const tmp = this.holdPiece;
+      this.holdPiece = type;
+      const shape = SHAPES[tmp].map(row => [...row]);
+      this.current = { type: tmp, shape, x: Math.floor((COLS - shape[0].length) / 2), y: 0 };
+    } else {
+      this.holdPiece = type;
+      this.spawnPiece();
+    }
+  }
+
+  getGhostY() {
+    if (!this.current) return 0;
+    let gy = this.current.y;
+    while (!this.collides(this.current.shape, this.current.x, gy + 1)) gy++;
+    return gy;
+  }
+
+  updateUI() {
+    $('score').textContent = this.score;
+    $('lines').textContent = this.lines;
+    $('level').textContent = this.level;
+  }
+
+  draw() {
+    ctx.clearRect(0, 0, 300, 600);
+    // Grid lines
+    ctx.strokeStyle = '#1a1a3e';
+    ctx.lineWidth = 0.5;
+    for (let r = 0; r <= ROWS; r++) {
+      ctx.beginPath(); ctx.moveTo(0, r * BLOCK); ctx.lineTo(300, r * BLOCK); ctx.stroke();
+    }
+    for (let c = 0; c <= COLS; c++) {
+      ctx.beginPath(); ctx.moveTo(c * BLOCK, 0); ctx.lineTo(c * BLOCK, 600); ctx.stroke();
+    }
+    // Locked blocks
+    for (let r = 0; r < ROWS; r++)
+      for (let c = 0; c < COLS; c++)
+        if (this.grid[r][c]) this.drawBlock(ctx, c, r, COLORS[this.grid[r][c]]);
+
+    if (this.current) {
+      // Ghost
+      const gy = this.getGhostY();
+      const {shape, x, type} = this.current;
+      for (let r = 0; r < shape.length; r++)
+        for (let c = 0; c < shape[r].length; c++)
+          if (shape[r][c]) this.drawGhost(ctx, x + c, gy + r, COLORS[type]);
+      // Current piece
+      for (let r = 0; r < shape.length; r++)
+        for (let c = 0; c < shape[r].length; c++)
+          if (shape[r][c]) this.drawBlock(ctx, x + c, this.current.y + r, COLORS[type]);
+    }
+
+    if (this.gameOver) {
+      $('gameOverOverlay').classList.add('show');
+      $('finalScore').textContent = this.score;
+    } else {
+      $('gameOverOverlay').classList.remove('show');
+    }
+
+    // Next piece preview
+    nctx.clearRect(0, 0, 120, 120);
+    const nextShape = SHAPES[this.next];
+    const bw = 24, rows = nextShape.length, cols = nextShape[0].length;
+    const ox = (120 - cols * bw) / 2, oy = (120 - rows * bw) / 2;
+    for (let r = 0; r < rows; r++)
+      for (let c = 0; c < cols; c++)
+        if (nextShape[r][c]) this.drawBlock(nctx, ox/bw + c, oy/bw + r, COLORS[this.next], bw);
+
+    // Hold piece
+    // (drawn on the main canvas for simplicity)
+  }
+
+  drawBlock(ctx, x, y, color, size = BLOCK) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x * size, y * size, size - 1, size - 1);
+    // Highlight
+    ctx.fillStyle = 'rgba(255,255,255,.2)';
+    ctx.fillRect(x * size, y * size, size - 1, 3);
+    ctx.fillRect(x * size, y * size, 3, size - 1);
+    // Shadow
+    ctx.fillStyle = 'rgba(0,0,0,.2)';
+    ctx.fillRect(x * size, y * size + size - 4, size - 1, 3);
+    ctx.fillRect(x * size + size - 4, y * size, 3, size - 1);
+  }
+
+  drawGhost(ctx, x, y, color, size = BLOCK) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.4;
+    ctx.strokeRect(x * size + 1, y * size + 1, size - 3, size - 3);
+    ctx.globalAlpha = 1;
+  }
+
+  update(deltaTime) {
+    if (this.gameOver || !this.current) return;
+    this.dropCounter += deltaTime;
+    if (this.dropCounter > this.getDropInterval()) {
+      this.dropCounter = 0;
+      this.move(0, 1);
+    }
+  }
+
+  handleKey(e) {
+    if (this.gameOver) return;
+    switch (e.key) {
+      case 'ArrowLeft':  this.move(-1, 0); break;
+      case 'ArrowRight': this.move(1, 0); break;
+      case 'ArrowDown':  this.move(0, 1); break;
+      case 'ArrowUp':    this.rotate(); break;
+      case ' ':          this.hardDrop(); e.preventDefault(); break;
+      case 'c': case 'C': this.hold(); break;
+      default: return;
+    }
+    e.preventDefault();
+  }
+}
+
+// --- Game loop ---
+const game = new Tetris();
+let lastTime = 0;
+
+function loop(time) {
+  const dt = time - lastTime;
+  lastTime = time;
+  game.update(dt);
+  game.draw();
+  requestAnimationFrame(loop);
+}
+
+// Keyboard
+document.addEventListener('keydown', e => game.handleKey(e));
+
+// Restart
+$('restart-btn').addEventListener('click', () => {
+  game.reset();
+  game.draw();
+});
+
+loop(0);
+game.draw();
+
+</script>
+</body>
+</html>
